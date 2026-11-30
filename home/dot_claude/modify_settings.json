@@ -9,6 +9,9 @@ baseline=$(cat <<'JSON'
     "type": "command",
     "command": "bash ~/.claude/statusline-wrapper.sh"
   },
+  "env": {
+    "FORCE_HYPERLINK": "1"
+  },
   "theme": "auto",
   "effortLevel": "medium",
   "editorMode": "vim",

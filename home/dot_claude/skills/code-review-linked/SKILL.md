@@ -57,8 +57,10 @@ Rules:
 
 ### 4. Link format
 
-Print each file as the path followed by the full URL in parentheses, as plain text:
+Print each file as a markdown link. The text is the path. The target is the URL:
 
-    src/foo/bar.ts (https://host/.../diff#src/foo/bar.ts)
+    [src/foo/bar.ts:42](https://host/.../diff#src/foo/bar.ts)
 
-Do not emit OSC 8 escape sequences. Claude Code strips the ESC bytes, so the raw escape text shows up as garbage. Plain URLs stay clickable in iTerm2 (Cmd+click).
+The setup sets `FORCE_HYPERLINK=1` in Claude Code settings. With it, iTerm2 shows a clickable link with the text only. Without it, Claude Code shows `text (url)`. Both work.
+
+Do not emit OSC 8 escape sequences yourself. Claude Code strips the ESC bytes.
