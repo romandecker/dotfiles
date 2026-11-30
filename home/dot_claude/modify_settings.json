@@ -13,6 +13,16 @@ baseline=$(cat <<'JSON'
   "effortLevel": "medium",
   "editorMode": "vim",
   "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/code-review-redirect.sh"
+          }
+        ]
+      }
+    ],
     "SessionStart": [
       {
         "hooks": [
