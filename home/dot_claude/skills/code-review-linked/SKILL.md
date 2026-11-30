@@ -55,17 +55,10 @@ Rules:
 - Do not change the findings. Do not merge or rerank them. Only add links.
 - Keep line numbers in the path text, for example `src/foo/bar.ts:42`. The link points to the file only.
 
-### 4. Pick the link format
+### 4. Link format
 
-Check the terminal once. Run:
+Print each file as the path followed by the full URL in parentheses, as plain text:
 
-    [ -n "$ITERM_PROFILE" ] || [ "$LC_TERMINAL" = iTerm2 ] || [ "$__CFBundleIdentifier" = com.googlecode.iterm2 ]
+    src/foo/bar.ts (https://host/.../diff#src/foo/bar.ts)
 
-This also works inside herdr, because herdr runs inside iTerm2 and keeps these variables.
-
-- **iTerm2 (exit code 0):** print each file as an OSC 8 hyperlink. The visible text is the path. Write the escape bytes `ESC ] 8 ; ; URL ESC \ text ESC ] 8 ; ; ESC \`. Use the real ESC character (0x1b), not the text `\e`.
-- **Otherwise:** print the path followed by the full URL in parentheses, as plain text:
-
-      src/foo/bar.ts (https://host/.../diff#src/foo/bar.ts)
-
-If the escape bytes show up as garbage in the output, switch to the plain format for the rest of the session and tell the user.
+Do not emit OSC 8 escape sequences. Claude Code strips the ESC bytes, so the raw escape text shows up as garbage. Plain URLs stay clickable in iTerm2 (Cmd+click).
