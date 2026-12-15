@@ -102,10 +102,9 @@ name_workspace() {
       ctx+="GitHub PR (if any):"$'\n'"$(cd "$wt_path" && gh pr view "$branch" --json title,body --jq '.title + "\n" + .body' 2>/dev/null | head -c 2000 || true)"$'\n'
     fi
 
-    answer=$(cd "$wt_path" && claude -p --model haiku \
-      --allowedTools "mcp__claude_ai_Atlassian_MCP__getJiraIssue" "mcp__bitbucket-server__get_pull_request" \
-      "Name a terminal workspace for a git branch. Reply with a suffix of 1 to 3 words, max 24 characters, lowercase, that says what the branch is about. Sources, in order: the Jira ticket if the branch name contains a ticket key (read it with getJiraIssue), the PR description (read it with get_pull_request if a Bitbucket PR URL is given), the commits below, the branch name. Do not repeat the ticket key or the words in the branch name. Do not write anything except one final line: SUFFIX: <suffix>
-$ctx" 2>/dev/null </dev/null | sed -n 's/^SUFFIX:[[:space:]]*//p' | tail -n1) || true
+    answer=$(cd "$wt_path" && claude -p "Name a terminal workspace for a git branch. Reply with a suffix of 1 to 3 words, max 24 characters, lowercase, that says what the branch is about. Sources, in order: the Jira ticket if the branch name contains a ticket key (read it with getJiraIssue), the PR description (read it with get_pull_request if a Bitbucket PR URL is given), the commits below, the branch name. Do not repeat the ticket key or the words in the branch name. Do not write anything except one final line: SUFFIX: <suffix>
+$ctx" --model haiku \
+      --allowedTools "mcp__claude_ai_Atlassian_MCP__getJiraIssue,mcp__bitbucket-server__get_pull_request" 2>/dev/null </dev/null | sed -n 's/^SUFFIX:[[:space:]]*//p' | tail -n1) || true
 
     suffix=$(printf '%s' "$answer" | tr -d '\n"`' | cut -c1-30 | sed 's/[[:space:]]*$//')
     [ -n "$suffix" ] || exit 0
