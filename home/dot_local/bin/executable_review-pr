@@ -118,4 +118,4 @@ fi
 # worktree. Unset it so git-worktree-go uses the source repo's workspace.
 unset HERDR_WORKSPACE_ID
 
-exec git worktree-go --prompt "/code-review $url" "$branch"
+exec git worktree-go --review --pr-url "$url" --prompt "/code-review $url" "$branch"

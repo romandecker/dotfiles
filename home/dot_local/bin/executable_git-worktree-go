@@ -12,6 +12,10 @@
 # Whenever it opens a workspace (fresh or previously closed), it splits it into
 # two stacked panes and runs claude in the top one. With --prompt, claude starts
 # with that text as its first message (only when the workspace is newly opened).
+# The workspace is renamed in the background by claude (haiku) to
+# "<branch> <very short suffix>", based on the ticket, PR description, commits
+# and branch name. With --review the label is "<branch> review <suffix>".
+# Falls back to the plain branch name when claude gives no usable answer.
 # For a fresh worktree it also installs dependencies (pnpm, yarn, bun or npm,
 # picked by lockfile) in a background herdr tab, and warms up VS Code.
 #
@@ -23,17 +27,22 @@ if ! git rev-parse --git-dir >/dev/null 2>&1; then
 fi
 
 prompt=""
+review=0
+pr_url=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --prompt) prompt="${2:-}"; shift 2 ;;
     --prompt=*) prompt="${1#--prompt=}"; shift ;;
+    --review) review=1; shift ;;
+    --pr-url) pr_url="${2:-}"; shift 2 ;;
+    --pr-url=*) pr_url="${1#--pr-url=}"; shift ;;
     *) break ;;
   esac
 done
 
 branch="${1:-}"
 if [ -z "$branch" ]; then
-  echo "Usage: git worktree-go [--prompt <text>] <branch>" >&2
+  echo "Usage: git worktree-go [--prompt <text>] [--review] [--pr-url <url>] <branch>" >&2
   exit 1
 fi
 
@@ -67,6 +76,45 @@ setup_panes() {
   fi
 }
 
+# Rename the workspace of the worktree at $1 to "<branch> [review] <suffix>".
+# The suffix comes from claude (haiku), which may read the Jira ticket named in
+# the branch and the PR. Runs detached, so the caller never waits for it and
+# the workspace is usable at once. The label first shows the plain branch name.
+name_workspace() {
+  local wt_path="$1"
+  (
+    # Survive the popup closing when the script exits.
+    trap '' HUP
+    local ws base ctx default_branch answer suffix label
+    ws=$(herdr worktree list --cwd "$repo_root" | jq -r --arg p "$wt_path" '.result.worktrees[] | select(.path == $p) | .open_workspace_id // empty' | head -n1)
+    [ -n "$ws" ] || exit 0
+
+    base="$simplified"
+    [ "$review" = 1 ] && base="$simplified review"
+    herdr workspace rename "$ws" "$base" >/dev/null 2>&1 || true
+
+    default_branch=$(git -C "$wt_path" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || true)
+    ctx="Branch: $branch"$'\n'
+    [ -n "$pr_url" ] && ctx+="PR: $pr_url"$'\n'
+    ctx+="Commits on the branch:"$'\n'"$(git -C "$wt_path" log --format=%s -n 15 "origin/${default_branch:-HEAD}..HEAD" 2>/dev/null || true)"$'\n'
+    ctx+="Changed files:"$'\n'"$(git -C "$wt_path" diff --stat "origin/${default_branch:-HEAD}...HEAD" 2>/dev/null | tail -n 15 || true)"$'\n'
+    if command -v gh >/dev/null 2>&1; then
+      ctx+="GitHub PR (if any):"$'\n'"$(cd "$wt_path" && gh pr view "$branch" --json title,body --jq '.title + "\n" + .body' 2>/dev/null | head -c 2000 || true)"$'\n'
+    fi
+
+    answer=$(cd "$wt_path" && claude -p --model haiku \
+      --allowedTools "mcp__claude_ai_Atlassian_MCP__getJiraIssue" "mcp__bitbucket-server__get_pull_request" \
+      "Name a terminal workspace for a git branch. Reply with a suffix of 1 to 3 words, max 24 characters, lowercase, that says what the branch is about. Sources, in order: the Jira ticket if the branch name contains a ticket key (read it with getJiraIssue), the PR description (read it with get_pull_request if a Bitbucket PR URL is given), the commits below, the branch name. Do not repeat the ticket key or the words in the branch name. Do not write anything except one final line: SUFFIX: <suffix>
+$ctx" 2>/dev/null </dev/null | sed -n 's/^SUFFIX:[[:space:]]*//p' | tail -n1) || true
+
+    suffix=$(printf '%s' "$answer" | tr -d '\n"`' | cut -c1-30 | sed 's/[[:space:]]*$//')
+    [ -n "$suffix" ] || exit 0
+    label="$base $suffix"
+    herdr workspace rename "$ws" "$label" >/dev/null 2>&1 || true
+  ) >/dev/null 2>&1 &
+  disown 2>/dev/null || true
+}
+
 existing=$(printf '%s' "$worktree_list" | jq -r --arg b "$branch" '.result.worktrees[] | select(.branch == $b) | [.path, (.open_workspace_id // "")] | @tsv' | head -n1)
 
 if [ -n "$existing" ]; then
@@ -81,6 +129,7 @@ if [ -n "$existing" ]; then
   else
     echo "worktree for '$branch' exists but was not open, opening it"
     setup_panes "$existing_path"
+    name_workspace "$existing_path"
   fi
   exit 0
 fi
@@ -108,6 +157,7 @@ path=$(printf '%s' "$result" | jq -r '.result.worktree.path')
 
 # Fresh worktree: two stacked panes, claude in the top one.
 setup_panes "$path"
+name_workspace "$path"
 new_ws=$(herdr worktree list --cwd "$repo_root" | jq -r --arg p "$path" '.result.worktrees[] | select(.path == $p) | .open_workspace_id // empty' | head -n1)
 
 # Fresh worktree: install dependencies.
