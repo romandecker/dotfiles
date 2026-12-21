@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Link the herdr ticket-status plugin and load its launchd timer.
+# Runs again when the plugin manifest or the plist changes.
+# manifest: {{ include "dot_local/share/herdr-plugins/ticket-status/herdr-plugin.toml" | sha256sum }}
+# plist: {{ include "private_Library/LaunchAgents/com.romande.herdr-ticket-status.plist.tmpl" | sha256sum }}
+set -eu
+
+if command -v herdr >/dev/null 2>&1; then
+    herdr plugin link "$HOME/.local/share/herdr-plugins/ticket-status" || true
+fi
+
+plist="$HOME/Library/LaunchAgents/com.romande.herdr-ticket-status.plist"
+if [ -f "$plist" ]; then
+    launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" "$plist"
+fi

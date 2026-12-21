@@ -1,0 +1,22 @@
+id = "romande.ticket-status"
+name = "Ticket status"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "Show the ticket status of each workspace as the $ticket sidebar token"
+platforms = ["macos"]
+
+# Fill all tokens again. Tokens are lost when the herdr server restarts.
+[[startup]]
+command = ["herdr-ticket-status", "refresh"]
+
+[[events]]
+on = "workspace.created"
+command = ["herdr-ticket-status", "event"]
+
+[[events]]
+on = "workspace.renamed"
+command = ["herdr-ticket-status", "event"]
+
+[[events]]
+on = "workspace.focused"
+command = ["herdr-ticket-status", "event"]

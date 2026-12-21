@@ -1,0 +1,278 @@
+#!/usr/bin/env bash
+#
+# herdr-ticket-status: show the ticket status of each herdr workspace as a
+# sidebar token. The ticket key comes from the branch name. The provider
+# (jira or github) comes from the host of the "origin" remote.
+#
+# Usage:
+#   herdr-ticket-status refresh        update every workspace (timer, startup)
+#   herdr-ticket-status one <ws_id>    update one workspace (event hooks)
+#   herdr-ticket-status event          same as "one", reads the plugin env
+#
+# The token is named "ticket". Add "$ticket" to [ui.sidebar.spaces] rows in
+# the herdr config. Status maps by category (todo, progress, done), unless a
+# line in ~/.config/herdr-ticket-status/statuses.conf matches the status name.
+# A failed lookup changes nothing. The token expires after the TTL, so a
+# broken login never leaves a wrong emoji for long.
+#
+# Host map: ~/.config/herdr-ticket-status/hosts.conf, lines
+# "<host> <provider> [site]". For jira, site is the Jira host, for example
+# example.atlassian.net.
+#
+# Jira login: the macOS keychain item "herdr-ticket-status-jira" holds the
+# string "<email>:<api token>". See the comment in hosts.conf.
+#
+# This script runs from launchd and herdr hooks. It always exits 0.
+#
+set -uo pipefail
+
+SOURCE="ticket-status"
+TOKEN="ticket"
+TTL_MS=900000
+CACHE_MAX_AGE=300
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/herdr-ticket-status"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/herdr-ticket-status"
+HOSTS_FILE="$CONF_DIR/hosts.conf"
+STATUSES_FILE="$CONF_DIR/statuses.conf"
+CACHE_FILE="$CACHE_DIR/status.tsv"
+HERDR="${HERDR_BIN_PATH:-herdr}"
+KEYCHAIN_ITEM="herdr-ticket-status-jira"
+
+mkdir -p "$CACHE_DIR"
+touch "$CACHE_FILE"
+
+# Print the emoji for category $1 and status name $2. A match in
+# statuses.conf wins. Its lines are "<emoji> <text>". The text matches when
+# the status name contains it, ignoring case. The first match wins.
+emoji_for() {
+  local match=""
+  if [ -n "$2" ] && [ -f "$STATUSES_FILE" ]; then
+    match=$(awk -v n="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" '
+      $1 !~ /^#/ && NF >= 2 {
+        e = $1; sub(/^[^ \t]+[ \t]+/, "")
+        if (index(n, tolower($0)) > 0) { print e; exit }
+      }' "$STATUSES_FILE")
+  fi
+  if [ -n "$match" ]; then
+    printf '%s' "$match"
+    return
+  fi
+  case "$1" in
+    todo) printf '📋' ;;
+    progress) printf '🔨' ;;
+    done) printf '✅' ;;
+  esac
+}
+
+# Print the git remote host of directory $1, or nothing.
+remote_host() {
+  local url
+  url=$(git -C "$1" remote get-url origin 2>/dev/null) || return 0
+  case "$url" in
+    *://*) url=${url#*://} ;;
+  esac
+  url=${url#*@}
+  url=${url%%[:/]*}
+  printf '%s' "$url"
+}
+
+# Print "owner/repo" of the origin remote of directory $1.
+remote_repo() {
+  local url
+  url=$(git -C "$1" remote get-url origin 2>/dev/null) || return 0
+  printf '%s' "$url" | sed -E 's#^[a-z+]+://[^/]+/##; s#^[^:]+:##; s#\.git$##'
+}
+
+provider_for_host() {
+  [ -f "$HOSTS_FILE" ] || return 0
+  awk -v h="$1" '$1 !~ /^#/ && $1 == h { print $2; exit }' "$HOSTS_FILE"
+}
+
+# Print the optional third column (provider argument) for host $1.
+arg_for_host() {
+  [ -f "$HOSTS_FILE" ] || return 0
+  awk -v h="$1" '$1 !~ /^#/ && $1 == h { print $3; exit }' "$HOSTS_FILE"
+}
+
+# Print the ticket key in branch $2 for provider $1, or nothing.
+key_for_branch() {
+  case "$1" in
+    jira) printf '%s' "$2" | grep -oE '[A-Z][A-Z0-9]+-[0-9]+' | head -n1 ;;
+    github) printf '%s' "$2" | sed -nE 's#^(.*/)?(gh-)?([0-9]+)([-_].*)?$#\3#p' ;;
+  esac
+}
+
+now() { date +%s; }
+
+# Print "category<TAB>name" cached for "provider repo key" if it is fresh.
+cache_get() {
+  awk -F'\t' -v t="$(now)" -v max="$CACHE_MAX_AGE" -v p="$1" -v r="$2" -v k="$3" \
+    '$2 == p && $3 == r && $4 == k && t - $1 <= max { print $5 "\t" $6; exit }' "$CACHE_FILE"
+}
+
+cache_put() {
+  local tmp
+  tmp=$(mktemp "$CACHE_DIR/tmp.XXXXXX")
+  awk -F'\t' -v p="$1" -v r="$2" -v k="$3" '!($2 == p && $3 == r && $4 == k)' "$CACHE_FILE" > "$tmp"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(now)" "$1" "$2" "$3" "$4" "${5:-}" >> "$tmp"
+  mv "$tmp" "$CACHE_FILE"
+}
+
+# Jira REST search for "$2", a comma separated key list, on site $1.
+# Prints "key<TAB>category<TAB>name" lines. Prints nothing on any failure.
+jira_search() {
+  local site=$1 keys=$2 creds body code
+  creds=$(security find-generic-password -s "$KEYCHAIN_ITEM" -w 2>/dev/null) || return 1
+  [ -n "$creds" ] || return 1
+  body=$(jq -nc --arg jql "key in ($keys)" \
+    '{jql: $jql, fields: ["status"], maxResults: 100}')
+  # The login goes through stdin so it never shows in the process list.
+  code=$(printf 'user = "%s"\n' "$creds" | curl -sS -K - --max-time 20 \
+    -o "$CACHE_DIR/jira.json" -w '%{http_code}' \
+    -H 'Content-Type: application/json' -H 'Accept: application/json' \
+    -X POST -d "$body" "https://$site/rest/api/3/search/jql" 2>/dev/null) || return 1
+  [ "$code" = 200 ] || return 1
+  jq -r '.issues[]? | [.key, (.fields.status.statusCategory.key // ""), (.fields.status.name // "")] | @tsv' \
+    "$CACHE_DIR/jira.json" 2>/dev/null
+}
+
+# Jira: fill the cache for the keys $2... on site $1. One batched query.
+# Jira rejects the whole query when one key does not exist, so a failed
+# batch falls back to one query per key.
+fetch_jira() {
+  local site=$1 out key
+  shift
+  [ "$#" -gt 0 ] || return 0
+  out=$(jira_search "$site" "$(printf '%s,' "$@" | sed 's/,$//')")
+  if [ -z "$out" ] && [ "$#" -gt 1 ]; then
+    for key in "$@"; do
+      out="$out
+$(jira_search "$site" "$key")"
+    done
+  fi
+  printf '%s\n' "$out" | while IFS=$'\t' read -r key cat name; do
+    [ -n "$key" ] || continue
+    case "$cat" in
+      new) cache_put jira "$site" "$key" todo "$name" ;;
+      indeterminate) cache_put jira "$site" "$key" progress "$name" ;;
+      done) cache_put jira "$site" "$key" done "$name" ;;
+    esac
+  done
+}
+
+# GitHub: one call per issue. Open counts as in progress.
+fetch_github() {
+  local repo=$1 key=$2 state
+  state=$(gh issue view "$key" -R "$repo" --json state -q .state 2>/dev/null) || return 0
+  case "$state" in
+    OPEN) cache_put github "$repo" "$key" progress ;;
+    CLOSED) cache_put github "$repo" "$key" done ;;
+  esac
+}
+
+# Collect one row per workspace: ws_id, provider, repo, key (pipe separated).
+# A row with an empty provider or key means "no ticket".
+collect_rows() {
+  local only=${1:-} snapshot
+  snapshot=$("$HERDR" api snapshot 2>/dev/null) || return 0
+  printf '%s' "$snapshot" | jq -r --arg only "$only" '
+    .result.snapshot.panes
+    | group_by(.workspace_id)[]
+    | [.[0].workspace_id, .[0].cwd]
+    | select($only == "" or .[0] == $only) | @tsv' |
+    while IFS=$'\t' read -r ws cwd; do
+      local host provider repo branch key
+      host=$(remote_host "$cwd")
+      provider=$(provider_for_host "$host")
+      branch=$(git -C "$cwd" branch --show-current 2>/dev/null)
+      key=""
+      repo=""
+      if [ -n "$provider" ] && [ -n "$branch" ]; then
+        key=$(key_for_branch "$provider" "$branch")
+        case "$provider" in
+          github) repo=$(remote_repo "$cwd") ;;
+          jira) repo=$(arg_for_host "$host") ;;
+        esac
+      fi
+      printf '%s|%s|%s|%s\n' "$ws" "$provider" "$repo" "$key"
+    done
+}
+
+set_token() {
+  "$HERDR" workspace report-metadata "$1" --source "$SOURCE" \
+    --token "$TOKEN=$2" --ttl-ms "$TTL_MS" >/dev/null 2>&1 || true
+}
+
+clear_token() {
+  "$HERDR" workspace report-metadata "$1" --source "$SOURCE" \
+    --clear-token "$TOKEN" >/dev/null 2>&1 || true
+}
+
+# Fetch what is stale, then set or clear the token of every row on stdin.
+apply_rows() {
+  local rows jira_pairs site
+  rows=$(cat)
+  [ -n "$rows" ] || return 0
+
+  jira_pairs=""
+  while IFS='|' read -r ws provider repo key; do
+    [ -n "$provider" ] && [ -n "$key" ] || continue
+    [ -z "$(cache_get "$provider" "$repo" "$key")" ] || continue
+    case "$provider" in
+      jira) [ -n "$repo" ] && jira_pairs="$jira_pairs$repo $key
+" ;;
+      github) fetch_github "$repo" "$key" ;;
+    esac
+  done <<EOF
+$rows
+EOF
+  for site in $(printf '%s' "$jira_pairs" | awk '{print $1}' | sort -u); do
+    # shellcheck disable=SC2046
+    fetch_jira "$site" $(printf '%s' "$jira_pairs" | awk -v s="$site" '$1 == s {print $2}' | sort -u)
+  done
+
+  while IFS='|' read -r ws provider repo key; do
+    if [ -z "$provider" ] || [ -z "$key" ]; then
+      clear_token "$ws"
+      continue
+    fi
+    local entry cat name
+    entry=$(cache_get "$provider" "$repo" "$key")
+    [ -n "$entry" ] || continue
+    cat=${entry%%$'\t'*}
+    name=${entry#*$'\t'}
+    [ -n "$cat" ] || continue
+    set_token "$ws" "$(emoji_for "$cat" "$name")"
+  done <<EOF
+$rows
+EOF
+}
+
+cmd=${1:-refresh}
+case "$cmd" in
+  refresh)
+    # A full refresh ignores the cache age.
+    : > "$CACHE_FILE"
+    collect_rows | apply_rows
+    ;;
+  one)
+    [ -n "${2:-}" ] || exit 0
+    collect_rows "$2" | apply_rows
+    ;;
+  event)
+    ws="${HERDR_WORKSPACE_ID:-}"
+    if [ -z "$ws" ] && [ -n "${HERDR_PLUGIN_EVENT_JSON:-}" ]; then
+      ws=$(printf '%s' "$HERDR_PLUGIN_EVENT_JSON" |
+        jq -r '.workspace.workspace_id // .workspace_id // empty' 2>/dev/null)
+    fi
+    if [ -n "$ws" ]; then
+      collect_rows "$ws" | apply_rows
+    else
+      collect_rows | apply_rows
+    fi
+    ;;
+  *)
+    echo "Usage: herdr-ticket-status refresh | one <workspace_id> | event" >&2
+    ;;
+esac
+exit 0
