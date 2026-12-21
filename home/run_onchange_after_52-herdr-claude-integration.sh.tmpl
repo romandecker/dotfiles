@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Install the herdr Claude Code integration. It reports the session ID to
+# herdr, so herdr runs "claude --resume <id>" after a server restart.
+# The hook entry in settings.json lives in dot_claude/modify_settings.json.
+# Runs again when that file changes.
+# settings: {{ include "dot_claude/modify_settings.json" | sha256sum }}
+set -eu
+
+if command -v herdr >/dev/null 2>&1; then
+    herdr integration install claude || true
+fi

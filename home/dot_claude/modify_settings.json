@@ -34,6 +34,16 @@ baseline=$(cat <<'JSON'
             "command": "~/.claude/task-observer-session-start.sh"
           }
         ]
+      },
+      {
+        "matcher": "^(startup|resume|clear|compact|fork)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash '/Users/romande/.claude/hooks/herdr-agent-state.sh' session",
+            "timeout": 10
+          }
+        ]
       }
     ]
   }
